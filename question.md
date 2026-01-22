@@ -1,0 +1,1 @@
+Modify the game so if certain skills are used in sequence without interruption, they result in a combo (e.g., “Strike” followed by “Power Strike” = “Fatal Combo”). Also, fix bug where player's health can go negative and not die.
