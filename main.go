@@ -113,6 +113,53 @@ type Skill struct {
 	Effects     []SkillEffect
 }
 
+type ComboKey struct {
+	PrevID int
+	CurrID int
+}
+
+type ComboRule struct {
+	ResultName        string
+	ResultDescription string
+	// If true, add previous skill's Power as bonus.
+	BonusPrevPower bool
+	FlatPowerBonus int
+}
+
+var comboRules = map[ComboKey]ComboRule{
+	// Strike -> Power Strike = Fatal Combo
+	{PrevID: 1, CurrID: 2}: {
+		ResultName:        "Fatal Combo",
+		ResultDescription: "Combo: Strike → Power Strike",
+		BonusPrevPower:    true,
+	},
+}
+
+func interruptSkillSequence(c *Character) {
+	c.HasLastSkill = false
+}
+
+func resolveCombo(user *Character, skill Skill) (resolved Skill, triggered bool, prev Skill) {
+	if !user.HasLastSkill {
+		return skill, false, Skill{}
+	}
+
+	prevSkill := user.LastSkillUsed
+	rule, ok := comboRules[ComboKey{PrevID: prevSkill.ID, CurrID: skill.ID}]
+	if !ok {
+		return skill, false, prevSkill
+	}
+
+	resolved = skill
+	resolved.Name = rule.ResultName
+	resolved.Description = rule.ResultDescription
+	if rule.BonusPrevPower {
+		resolved.Power += prevSkill.Power
+	}
+	resolved.Power += rule.FlatPowerBonus
+	return resolved, true, prevSkill
+}
+
 // Global skill pool
 var skillPool = map[int]Skill{
 	1: {1, "Strike", SkillAttack, 10, "A basic melee attack", 0, 1, []SkillEffect{}},
@@ -198,8 +245,10 @@ type Character struct {
 	Img              rl.Texture2D
 	SkillIDs         []int
 	PlayerSkills     map[int]PlayerSkill // Player's skill data
-	SkillCooldowns   map[string]int
+	SkillCooldowns   map[int]int
 	ActiveEffects    []SkillEffect
+	HasLastSkill     bool
+	LastSkillUsed    Skill
 }
 
 type EnemyTemplate struct {
@@ -403,7 +452,7 @@ func initializePlayer() {
 		SkillPoints:      3, // Start with some skill points
 		SkillIDs:         []int{1, 2},
 		PlayerSkills:     make(map[int]PlayerSkill), // Initialize skill data
-		SkillCooldowns:   make(map[string]int),
+		SkillCooldowns:   make(map[int]int),
 	}
 
 	// Initialize starting skill
@@ -569,7 +618,7 @@ func generateRandomEnemy() Character {
 		Speed:          template.Speed, // Set enemy speed
 		BaseSpeed:      template.Speed, // Set enemy base speed
 		SkillIDs:       template.SkillIDs,
-		SkillCooldowns: make(map[string]int),
+		SkillCooldowns: make(map[int]int),
 	}
 }
 
@@ -729,9 +778,9 @@ func update() {
 				}
 			}
 			// Update player cooldowns
-			for skillName, cooldown := range player.SkillCooldowns {
+			for skillID, cooldown := range player.SkillCooldowns {
 				if cooldown > 0 {
-					player.SkillCooldowns[skillName] = cooldown - 1
+					player.SkillCooldowns[skillID] = cooldown - 1
 				}
 			}
 		} else {
@@ -746,9 +795,9 @@ func update() {
 				}
 			}
 			// Update enemy cooldowns
-			for skillName, cooldown := range enemy.SkillCooldowns {
+			for skillID, cooldown := range enemy.SkillCooldowns {
 				if cooldown > 0 {
-					enemy.SkillCooldowns[skillName] = cooldown - 1
+					enemy.SkillCooldowns[skillID] = cooldown - 1
 				}
 			}
 		}
@@ -762,9 +811,28 @@ func update() {
 		}
 	}
 
-	if turnDelay == 1 {
+	if turnDelay == 1 && gameState == "battle" {
 		applyEffects(&player)
 		applyEffects(&enemy)
+
+		// Clamp HP after effect ticks
+		if player.HP < 0 {
+			player.HP = 0
+		}
+		if enemy.HP < 0 {
+			enemy.HP = 0
+		}
+
+		// Resolve win/lose from effect damage
+		if player.HP <= 0 {
+			gameState = "lose"
+			showSkills = false
+			turnDelay = 0
+		} else if enemy.HP <= 0 {
+			gameState = "win"
+			showSkills = false
+			turnDelay = 0
+		}
 	}
 }
 
@@ -886,6 +954,8 @@ func applyEffects(c *Character) {
 
 				battleLog = append(battleLog, builder.String())
 
+				// Skipping a turn breaks combo sequences
+				interruptSkillSequence(c)
 				nextTurn()
 				turnDelay = 60
 			}
@@ -916,6 +986,8 @@ func applyEffects(c *Character) {
 				if rand.Intn(100) < (eff.Potency / 3) {
 					battleLog = append(battleLog, fmt.Sprintf("%s suffers toxic shock! %d damage and paralyzed! (Stack: %d)",
 						c.Name, poisonDamage, eff.StackCount))
+					// Skipping a turn breaks combo sequences
+					interruptSkillSequence(c)
 					nextTurn()
 					turnDelay = 60
 				} else {
@@ -932,6 +1004,11 @@ func applyEffects(c *Character) {
 		}
 	}
 	c.ActiveEffects = newEffects
+
+	// Prevent negative HP from effect damage
+	if c.HP < 0 {
+		c.HP = 0
+	}
 }
 
 func drawStartScreen() {
@@ -1298,6 +1375,7 @@ func restorePlayer() {
 	player.Speed = player.BaseSpeed
 	player.SpeedBuff = 0
 	player.ActiveEffects = []SkillEffect{}
+	player.HasLastSkill = false
 
 	// Clear cooldowns
 	for skill := range player.SkillCooldowns {
@@ -1410,7 +1488,7 @@ func drawSkillMenu() {
 		}
 
 		cooldownText := ""
-		if cooldown, exists := player.SkillCooldowns[skill.Name]; exists && cooldown > 0 {
+		if cooldown, exists := player.SkillCooldowns[skill.ID]; exists && cooldown > 0 {
 			cooldownText = fmt.Sprintf(" (CD: %d)", cooldown)
 		}
 
@@ -1453,50 +1531,60 @@ func cleanseEffect(user *Character, effect EffectType) {
 	user.ActiveEffects = result
 }
 func useSkill(user *Character, target *Character, skill Skill) bool {
+	resolvedSkill, comboTriggered, prevSkill := resolveCombo(user, skill)
+
 	// Check if the skill is on cooldown
-	if cooldown, exists := user.SkillCooldowns[skill.Name]; exists && cooldown > 0 {
+	if cooldown, exists := user.SkillCooldowns[skill.ID]; exists && cooldown > 0 {
 		return false // Skill is on cooldown, cannot use
 	}
 
 	// Check if the user has enough mana
-	if user.Mana < skill.Cost {
+	if user.Mana < resolvedSkill.Cost {
 		return false // Not enough mana
 	}
 
 	// Deduct the mana cost
-	user.Mana -= skill.Cost
+	user.Mana -= resolvedSkill.Cost
 
 	// Set the cooldown
-	user.SkillCooldowns[skill.Name] = skill.Cooldown
+	user.SkillCooldowns[skill.ID] = resolvedSkill.Cooldown
 
 	// Apply the skill effect
-	switch skill.Type {
+	switch resolvedSkill.Type {
 	case SkillAttack:
-		damage := skill.Power + user.Attack
+		damage := resolvedSkill.Power + user.Attack
 		target.HP -= damage
 		if target.HP < 0 {
 			target.HP = 0
 		}
 
 	case SkillHeal:
-		user.HP += skill.Power
+		user.HP += resolvedSkill.Power
 		if user.HP > user.MaxHP {
 			user.HP = user.MaxHP
 		}
 		cleanseEffect(user, EffectPoison)
 
 	case SkillBuff:
-		user.AttackBuff = skill.Power
+		user.AttackBuff = resolvedSkill.Power
 		user.Attack = user.BaseAttack + user.AttackBuff
-		user.BuffTurns = skill.Cooldown
+		user.BuffTurns = resolvedSkill.Cooldown
 	}
 
-	battleLog = append(battleLog, fmt.Sprintf("%s used %s!", user.Name, skill.Name))
+	if comboTriggered {
+		battleLog = append(battleLog, fmt.Sprintf("Combo! %s → %s = %s!",
+			prevSkill.Name, skill.Name, resolvedSkill.Name))
+	}
+	battleLog = append(battleLog, fmt.Sprintf("%s used %s!", user.Name, resolvedSkill.Name))
 
 	// Apply skill effects with stacking/interaction system
-	for _, eff := range skill.Effects {
+	for _, eff := range resolvedSkill.Effects {
 		checkEffectInteractions(target, eff)
 	}
+
+	// Track last successfully used skill for combos
+	user.LastSkillUsed = skill
+	user.HasLastSkill = true
 
 	return true
 }
